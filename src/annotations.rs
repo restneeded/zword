@@ -1114,6 +1114,15 @@ fn now_ms() -> u64 {
         .map_or(0, |duration| duration.as_millis() as u64)
 }
 
+/// Whether a writer made the directory of a set and not yet the one for its
+/// revisions: nothing is published there.
+#[cfg(windows)]
+fn log_is_not_made(directory: &Path) -> bool {
+    fs::symlink_metadata(directory.join("log"))
+        .is_err_and(|error| error.kind() == ErrorKind::NotFound)
+        && snapshot_revisions(directory).is_empty()
+}
+
 /// The directory of a binary's annotation set. `Ok(None)` when the set does
 /// not exist and `create` is false.
 fn set_directory(root: &Path, binary_id: &str, create: bool) -> Result<Option<PathBuf>> {
@@ -1147,6 +1156,9 @@ fn set_directory(root: &Path, binary_id: &str, create: bool) -> Result<Option<Pa
         #[cfg(windows)]
         {
             store::trust::admit_local_cached_directory(root, &directory)?;
+            if log_is_not_made(&directory) {
+                return Ok(None);
+            }
             store::trust::admit_local_cached_directory(root, &directory.join("log"))?;
         }
         #[cfg(target_os = "macos")]
@@ -1854,6 +1866,9 @@ fn admit_cached_set(root: &Path, directory: &Path, revision: u64) -> Result<()> 
         return Ok(());
     }
     store::trust::admit_local_cached_directory(root, directory)?;
+    if revision == 0 && log_is_not_made(directory) {
+        return Ok(());
+    }
     store::trust::admit_local_cached_directory(root, &directory.join("log"))?;
     if revision > 0 {
         let path = log_path(directory, revision);
@@ -3132,6 +3147,22 @@ mod private_windows_output_tests {
             "received store was not marked"
         );
         assert_eq!(load(&root, &binary_id)?.revision(), 1);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_set_whose_log_directory_is_not_made_yet_is_empty() -> Result<()> {
+        // Another process makes `v1` first and `v1/log` next.
+        let (root, binary_id, directory) = set("windows-annotation-log-not-made")?;
+        fs::remove_dir(directory.join("log"))?;
+        assert_eq!(load_stored(&root, &binary_id)?.revision, 0);
+        // Again as the set this process holds.
+        remember(&root, &binary_id, &empty());
+        assert_eq!(load_stored(&root, &binary_id)?.revision, 0);
+        // A log that is gone from a set with a snapshot is still refused.
+        fs::write(directory.join("snapshot-0000000001.json"), b"{}")?;
+        assert!(load_stored(&root, &binary_id).is_err());
         fs::remove_dir_all(root)?;
         Ok(())
     }
