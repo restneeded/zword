@@ -8209,12 +8209,15 @@ fn verify_pe_static_table<'data, R: ReadRef<'data>>(
 /// relocation's target, the import and delay-import address tables and
 /// module handle slots, the TLS index slot, and every in-image pointer slot
 /// of the load configuration (the security cookie and the control-flow
-/// guard function pointers among them). Bounded by `MAX_PE_LOADER_WRITES`.
+/// guard function pointers among them). Bounded by
+/// `MAX_ANY_SIZE_LOADER_WRITES`: under the smaller bound the import table is
+/// read with its whole section, and an image whose `.rdata` is larger than
+/// one metadata read would lose every dispatch table.
 fn pe_loader_writes<'data, R: ReadRef<'data>>(
     image: &object::read::pe::PeFile64<'data, R>,
     data: R,
 ) -> Result<Vec<Range<u64>>> {
-    pe_loader_write_ranges(image, data, true, MAX_PE_LOADER_WRITES)
+    pe_loader_write_ranges(image, data, true, MAX_ANY_SIZE_LOADER_WRITES)
 }
 
 /// `writes` as the overlap test of [`verify_pe_dispatch_table`] reads them:
@@ -8238,6 +8241,11 @@ fn merge_loader_writes(mut writes: Vec<Range<u64>>) -> Vec<Range<u64>> {
 /// Loader writes every reader up to sweep v124 collects before it gives up
 /// on the image's loader metadata.
 const MAX_PE_LOADER_WRITES: usize = 1 << 20;
+/// Loader writes (base relocations, import slots) read from an image of any
+/// size. A relocation entry is two bytes of a directory that is read in one
+/// piece of at most 8 MiB, so no readable directory has more than about 4.2
+/// million; a write is 16 bytes until merged.
+const MAX_ANY_SIZE_LOADER_WRITES: usize = 8 << 20;
 
 fn pe_loader_write_ranges<'data, R: ReadRef<'data>>(
     image: &object::read::pe::PeFile64<'data, R>,
@@ -14563,6 +14571,74 @@ mod tests {
         })();
         std::fs::remove_file(&path)?;
         result
+    }
+
+    #[test]
+    fn a_pe_dispatch_table_is_read_when_the_imports_lie_in_a_large_section() -> Result<()> {
+        const OPTIONAL: usize = 0x98;
+        const DIRECTORIES: usize = OPTIONAL + 112;
+        const SECTION: usize = DIRECTORIES + 16 * 8;
+        const IMAGE_BASE: u64 = 0x1_8000_0000;
+        const RAW: usize = 0x200;
+        const RDATA: u32 = 0x1000;
+        const NAME: u32 = RDATA + 0x80;
+        const SLOTS: u32 = RDATA + 0x100;
+        const TABLE: u32 = RDATA + 0x200;
+        // One page more than a metadata read may hold.
+        const SIZE: u32 = BoundedObjectRead::MAX_SINGLE_READ as u32 + 0x1000;
+        let mut bytes = vec![0_u8; RAW + SIZE as usize];
+        let mut put =
+            |offset: usize, value: &[u8]| bytes[offset..][..value.len()].copy_from_slice(value);
+        let raw = |rva: u32| RAW + (rva - RDATA) as usize;
+        let imports = DIRECTORIES + pe::IMAGE_DIRECTORY_ENTRY_IMPORT * 8;
+        put(0, b"MZ");
+        put(0x80, b"PE\0\0");
+        put(0x84, &pe::IMAGE_FILE_MACHINE_AMD64.0.to_le_bytes());
+        put(0x86, &1_u16.to_le_bytes());
+        put(0x94, &240_u16.to_le_bytes());
+        put(0x96, &pe::IMAGE_FILE_EXECUTABLE_IMAGE.0.to_le_bytes());
+        put(OPTIONAL, &pe::IMAGE_NT_OPTIONAL_HDR64_MAGIC.to_le_bytes());
+        put(OPTIONAL + 24, &IMAGE_BASE.to_le_bytes());
+        let read_only = pe::IMAGE_SCN_CNT_INITIALIZED_DATA | pe::IMAGE_SCN_MEM_READ;
+        for (offset, value) in [
+            (0x3c, 0x80),
+            (OPTIONAL + 32, 0x1000),
+            (OPTIONAL + 36, 0x200),
+            (OPTIONAL + 56, RDATA + SIZE),
+            (OPTIONAL + 60, 0x200),
+            (OPTIONAL + 108, 16),
+            (imports, RDATA),
+            (imports + 4, 40),
+            (SECTION + 8, SIZE),
+            (SECTION + 12, RDATA),
+            (SECTION + 16, SIZE),
+            (SECTION + 20, RAW as u32),
+            (SECTION + 36, read_only.0),
+            // One library with one slot. Zeros end both lists.
+            (raw(RDATA) + 12, NAME),
+            (raw(RDATA) + 16, SLOTS),
+        ] {
+            put(offset, &value.to_le_bytes());
+        }
+        put(raw(NAME), b"a.dll\0");
+        put(raw(SLOTS), &(1_u64 << 63 | 1).to_le_bytes());
+        let rows = [0x11, 0x22, 0x33, 0x44_u32].map(u32::to_le_bytes).concat();
+        put(raw(TABLE), &rows);
+
+        let image = Image::open_snapshot_bytes("large.dll".as_ref(), bytes.into())?;
+        assert_eq!(
+            image.read_static_dispatch_table(IMAGE_BASE + u64::from(TABLE), 16)?,
+            (raw(TABLE) as u64, rows)
+        );
+        // The slot the loader fills is known, and no table may lie over it.
+        let error = image
+            .read_static_dispatch_table(IMAGE_BASE + u64::from(SLOTS), 16)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("the PE loader writes bytes"),
+            "{error:#}"
+        );
+        Ok(())
     }
 
     #[test]
