@@ -62,11 +62,14 @@ pub const QUICK_REFS_SCHEMA_VERSION: u32 = 1;
 /// address (`analysis::only_reads_own_address`) from the function index of
 /// 0.2.5 on.
 /// The rows belong to one function index, so none made before is read.
-pub const QUICK_REFS_PROFILE: &str = "quick-references-v4";
+///
+/// v5 records data references to zero-filled memory (`.bss`), which v4 left
+/// out.
+pub const QUICK_REFS_PROFILE: &str = "quick-references-v5";
 const MAGIC: &[u8; 8] = b"ZWQREF01";
 const PARTIAL_MAGIC: &[u8; 8] = b"ZWQRPT01";
-pub(crate) const FILE_NAME: &str = "quick-references-v4.zwi";
-const PARTIAL_NAME: &str = "quick-references-v4.partial";
+pub(crate) const FILE_NAME: &str = "quick-references-v5.zwi";
+const PARTIAL_NAME: &str = "quick-references-v5.partial";
 /// Chained unwind records followed from one fragment to its function.
 const MAX_UNWIND_CHAIN: usize = 32;
 /// Exception directory rows read for the chained-parent table.
@@ -952,10 +955,14 @@ struct PartialHeader {
     coverage: Coverage,
 }
 
-/// Mapped, file-backed address ranges of an image.
+/// Mapped address ranges of an image.
 struct Layout {
-    /// `(start, end, executable)`, sorted by start.
+    /// The file-backed ranges as `(start, end, executable)`, sorted by start.
     mapped: Vec<(u64, u64, bool)>,
+    /// Readable memory behind the file-backed part of a segment, which the
+    /// loader fills with zeros. Data references may name it; no code or
+    /// pointer is read there.
+    zero_filled: Vec<(u64, u64)>,
     /// Immediates are tested only when no mapping starts below 64 KiB:
     /// with a low base every small constant would look like an address.
     immediates: bool,
@@ -982,13 +989,39 @@ impl Layout {
             .collect();
         mapped.sort_unstable();
         let immediates = mapped.first().is_some_and(|first| first.0 >= 0x1_0000);
-        Self { mapped, immediates }
+        let zero_filled = image
+            .info
+            .segments
+            .iter()
+            .filter(|segment| {
+                !zero_fill && segment.readable && segment.file_size < segment.memory_size
+            })
+            .filter_map(|segment| {
+                Some((
+                    segment.address.checked_add(segment.file_size)?,
+                    segment.address.checked_add(segment.memory_size)?,
+                ))
+            })
+            .collect();
+        Self {
+            mapped,
+            zero_filled,
+            immediates,
+        }
     }
 
     fn is_mapped(&self, address: u64) -> bool {
         self.mapped
             .iter()
             .any(|(start, end, _)| address >= *start && address < *end)
+    }
+
+    fn holds_data(&self, address: u64) -> bool {
+        self.is_mapped(address)
+            || self
+                .zero_filled
+                .iter()
+                .any(|(start, end)| address >= *start && address < *end)
     }
 }
 
@@ -1089,7 +1122,7 @@ impl Scan<'_> {
     }
 
     fn data(&mut self, kind: RefKind, source: u64, target: u64, size: usize) {
-        if self.layout.is_mapped(target) {
+        if self.layout.holds_data(target) {
             self.push(kind, source, target, size);
         }
     }
@@ -3188,6 +3221,33 @@ pub(crate) mod tests {
         bytes
     }
 
+    /// A variable without an initial value has an address and no bytes in the
+    /// file: the end of a segment that is larger in memory.
+    #[test]
+    fn a_reference_to_zero_filled_data_is_a_row() {
+        let mut bytes = fixtures::elf64();
+        // `main`: mov rax, [rip+0x3001f9]; mov rcx, [rip+0x300272]; ret.
+        bytes[0x100..0x10f].copy_from_slice(&[
+            0x48, 0x8b, 0x05, 0xf9, 0x01, 0x30, 0x00, 0x48, 0x8b, 0x0d, 0x72, 0x02, 0x30, 0x00,
+            0xc3,
+        ]);
+        bytes[0x300 + 48 + 16..][..8].copy_from_slice(&15_u64.to_le_bytes());
+        // p_memsz of the writable segment at 0x700280, which has 0x40 bytes in
+        // the file.
+        bytes[0x40 + 2 * 56 + 40..][..8].copy_from_slice(&0x100_u64.to_le_bytes());
+        let built = prepare("qrefs-zero-fill", &bytes);
+        let refs = ready(&built);
+        let rows = |address: u64| {
+            let (_, rows) = refs.references_to(address, address + 1, 0, 16);
+            rows.iter()
+                .map(|row| (row.source, row.kind))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rows(0x70_0300), [(0x40_0100, RefKind::DataRead)]);
+        // The first address behind the segment.
+        assert!(rows(0x70_0380).is_empty());
+    }
+
     /// `jal ra,.+4` is the call of no function, unless one is declared there.
     #[test]
     fn a_risc_v_call_that_reads_its_own_address_is_no_row() {
@@ -3545,6 +3605,7 @@ pub(crate) mod tests {
     fn aarch64_patterns_follow_the_a64_encodings() {
         let layout = Layout {
             mapped: vec![(0x1_0000, 0x3_0000, true)],
+            zero_filled: Vec::new(),
             immediates: true,
         };
         fn words(words: &[u32]) -> Vec<u8> {
@@ -3605,6 +3666,7 @@ pub(crate) mod tests {
     fn only_a_branch_to_the_own_entry_is_a_self_jump() {
         let layout = Layout {
             mapped: vec![(0x1_0000, 0x3_0000, true)],
+            zero_filled: Vec::new(),
             immediates: true,
         };
         let code: Vec<u8> = [
@@ -3656,6 +3718,7 @@ pub(crate) mod tests {
     fn aarch64_records_the_length_beside_a_computed_address() {
         let layout = Layout {
             mapped: vec![(0x1_0000, 0x3_0000, true)],
+            zero_filled: Vec::new(),
             immediates: true,
         };
         let run = |words: &[u32]| {
@@ -3955,6 +4018,7 @@ pub(crate) mod tests {
     fn a64_data_rows(code: &[u32]) -> Vec<(u64, u64, RefKind)> {
         let layout = Layout {
             mapped: vec![(0x1_0000, 0x3_0000, true)],
+            zero_filled: Vec::new(),
             immediates: true,
         };
         let bytes: Vec<u8> = code.iter().flat_map(|word| word.to_le_bytes()).collect();
@@ -4296,6 +4360,7 @@ pub(crate) mod tests {
                 (0x1000 + 5 * stride + 7, 0x1000 + 5 * stride + 9, false),
                 (0x1000 + 9 * stride - 4, 0x1000 + 9 * stride + 4, false),
             ],
+            zero_filled: Vec::new(),
             immediates: false,
         };
         // Inside a mapping: the next stride point, as before.
