@@ -7,7 +7,7 @@ use super::super::profile;
 use super::super::protos::{Family, lookup};
 use super::super::{Decompilation, DecompilationStatus};
 use crate::analysis::{AnalysisProfile, FunctionGraph};
-use crate::x86_32_abi::tests::{block, graph, importing_graph};
+use crate::x86_32_abi::tests::{block, graph, importing_from, importing_graph};
 use crate::x86_32_abi::{CALLEE_STACK_WARNING_PREFIX, CalleeStack};
 use crate::x86_32_results::Leaves;
 
@@ -312,4 +312,48 @@ fn a_64_bit_result_passes_the_check_of_the_stack_cookie() {
     assert!(text.contains("uint64_t sub_401000("), "{text}");
     assert!(text.contains("uint32_t v1 = stack_8;"), "{text}");
     assert!(text.contains("return (uint64_t)v1 << 32 | "), "{text}");
+}
+
+/// `DllGetClassObject` of a COM proxy DLL (a 32-bit `aadtb.dll`): it returns
+/// what RPCRT4's `NdrDllGetClassObject` returns. The prototype database does
+/// not declare that helper, so the stack it removes (six words, `__stdcall`)
+/// was not known and nothing after the call was: the function showed as
+/// `void`.
+#[test]
+fn the_result_of_an_rpc_proxy_entry_helper_is_returned() {
+    let code = [
+        0x55, 0x8b, 0xec, // push ebp; mov ebp, esp
+        0x56, // push esi
+        0x68, 0x00, 0x30, 0x40, 0x00, // push 0x403000
+        0x68, 0x10, 0x30, 0x40, 0x00, // push 0x403010
+        0x68, 0x20, 0x30, 0x40, 0x00, // push 0x403020
+        0xff, 0x75, 0x10, // push [ebp+0x10]
+        0xff, 0x75, 0x0c, // push [ebp+0xc]
+        0xff, 0x75, 0x08, // push [ebp+8]
+        0xff, 0x15, 0x60, 0x20, 0x40, 0x00, // call [0x402060]
+        0x8b, 0xf0, // mov esi, eax
+        0x8b, 0xc6, 0x5e, // mov eax, esi; pop esi
+        0x5d, 0xc2, 0x0c, 0x00, // pop ebp; ret 0xc
+    ];
+    let of_library = |library| {
+        let graph = graph(vec![block(0x401000, &code, &[])]);
+        now(&importing_from(graph, library, &["NdrDllGetClassObject"]))
+    };
+    let output = of_library("RPCRT4.dll");
+    let text = output.decompilation.text();
+    assert!(
+        text.contains("return NdrDllGetClassObject(stack_4, stack_8, stack_c, 0x403020, 0x403010, 0x403000);"),
+        "{text}"
+    );
+    assert!(!text.contains("void sub_401000("), "{text}");
+    assert_eq!(
+        output.decompilation.status,
+        Complete,
+        "{text}\n{:?}",
+        reasons(&output)
+    );
+    // Only RPCRT4's helper is known so: the same name in another library
+    // still has no evidence.
+    let text = of_library("OTHER.dll").decompilation.text();
+    assert!(!text.contains("return NdrDllGetClassObject("), "{text}");
 }

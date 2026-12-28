@@ -1539,11 +1539,21 @@ pub(crate) fn importing_graph(code: &[u8], imports: &[&str]) -> FunctionGraph {
 
 /// `graph` in an image whose import slots from 0x402060 up are `imports` of
 /// KERNEL32.dll.
-pub(crate) fn importing(mut graph: FunctionGraph, imports: &[&str]) -> FunctionGraph {
+pub(crate) fn importing(graph: FunctionGraph, imports: &[&str]) -> FunctionGraph {
+    importing_from(graph, "KERNEL32.dll", imports)
+}
+
+/// `graph` in an image whose import slots from 0x402060 up are `imports` of
+/// `library`.
+pub(crate) fn importing_from(
+    mut graph: FunctionGraph,
+    library: &str,
+    imports: &[&str],
+) -> FunctionGraph {
     let mut slots = crate::pe_metadata::PeImportIndex::new();
     for (index, name) in imports.iter().enumerate() {
         let slot = 0x402060 + 4 * index as u64;
-        slots.insert(slot, import_target(slot, name));
+        slots.insert(slot, import_target_in(slot, library, name));
     }
     attribute_import_slots(&mut graph, &slots);
     graph
@@ -1551,6 +1561,11 @@ pub(crate) fn importing(mut graph: FunctionGraph, imports: &[&str]) -> FunctionG
 
 /// An import slot of a PE32 index, named `name` in KERNEL32.dll.
 fn import_target(slot: u64, name: &str) -> PeImportTarget {
+    import_target_in(slot, "KERNEL32.dll", name)
+}
+
+/// An import slot of a PE32 index, named `name` in `library`.
+fn import_target_in(slot: u64, library: &str, name: &str) -> PeImportTarget {
     use crate::pe_metadata::{PeImportTable, PeString};
     PeImportTarget {
         slot_address: slot,
@@ -1558,7 +1573,7 @@ fn import_target(slot: u64, name: &str) -> PeImportTarget {
         descriptor_file_offset: 0x600,
         lookup_file_offset: 0x640,
         library: PeString {
-            text: "KERNEL32.dll".to_owned(),
+            text: library.to_owned(),
             file_offset: 0x6b0,
         },
         name: Some(PeString {

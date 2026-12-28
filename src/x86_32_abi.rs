@@ -2164,6 +2164,16 @@ pub(crate) fn import_evidence(import: &PeImportTarget) -> Result<ImportEvidence,
             reads: words::first_words(u32::from(bytes / 4)),
         });
     }
+    if let Some(bytes) = rpc_proxy_entry(&import.library.text, name) {
+        return Ok(ImportEvidence {
+            kind: I386Kind::Stdcall,
+            pops: bytes,
+            words: u8::try_from(bytes / 4).ok(),
+            basis: I386Basis::ImportPrototype,
+            registers: 0,
+            reads: words::first_words(u32::from(bytes / 4)),
+        });
+    }
     use crate::decompile::abi::DeclaredConvention;
     let Some(lookup) = crate::decompile::protos::lookup(
         crate::decompile::protos::Family::Windows,
@@ -2212,6 +2222,27 @@ pub(crate) fn import_evidence(import: &PeImportTarget) -> Result<ImportEvidence,
             "import {name} is declared {}, which is not modeled",
             convention.name()
         )),
+    }
+}
+
+/// The argument bytes of an RPC proxy entry helper of RPCRT4.dll that the
+/// prototype database does not declare. `rpcproxy.h` declares them
+/// `RPC_ENTRY`, `__stdcall` on i386; every COM proxy DLL's
+/// `DllGetClassObject` and `DllCanUnloadNow` end in one, often through a
+/// delay-load slot.
+fn rpc_proxy_entry(library: &str, name: &str) -> Option<u16> {
+    if !library.eq_ignore_ascii_case("rpcrt4.dll") {
+        return None;
+    }
+    match name {
+        // (REFCLSID, REFIID, void **, const ProxyFileInfo **, const CLSID *,
+        // CStdPSFactoryBuffer *)
+        "NdrDllGetClassObject" => Some(24),
+        // (CStdPSFactoryBuffer *)
+        "NdrDllCanUnloadNow" => Some(4),
+        // (HMODULE, const ProxyFileInfo **, const CLSID *)
+        "NdrDllRegisterProxy" | "NdrDllUnregisterProxy" => Some(12),
+        _ => None,
     }
 }
 
