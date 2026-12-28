@@ -4115,9 +4115,57 @@ fn is_stack_check(function: &Function, site: &CallSite) -> bool {
     let Op::Bin(BinaryOp::Xor, a, b) = function.value(argument.value).op else {
         return false;
     };
-    let frame_address = |id: ValueId| entry_stack_offset(function, id, sp).is_some();
+    let frame_address = |id: ValueId| {
+        entry_stack_offset(function, id, sp).is_some() || aligned_frame_address(function, id, sp)
+    };
     let loaded = |id: ValueId| matches!(function.value(id).op, Op::Load { .. });
     (loaded(a) && frame_address(b)) || (loaded(b) && frame_address(a))
+}
+
+/// Whether `value` is an address in a frame whose function aligns the stack
+/// pointer (`and esp, -16`): additions and subtractions of constants over
+/// `x & mask`, where `mask` clears only some of the lowest bits and `x` is
+/// at a fixed distance from the stack pointer at entry. Such an address is
+/// at no fixed distance from the entry, but it is still the stack pointer.
+fn aligned_frame_address(function: &Function, mut value: ValueId, sp: VarId) -> bool {
+    let constant = |id: ValueId| match function.values.get(id as usize).map(|v| &v.op) {
+        Some(Op::Const(constant)) => Some(constant.get()),
+        _ => None,
+    };
+    for _ in 0..MAX_STACK_CHAIN {
+        let Some(current) = function.values.get(value as usize) else {
+            return false;
+        };
+        match current.op {
+            Op::Bin(BinaryOp::Add, a, b) => match (constant(a), constant(b)) {
+                (None, Some(_)) => value = a,
+                (Some(_), None) => value = b,
+                _ => return false,
+            },
+            Op::Bin(BinaryOp::Subtract, a, b) if constant(b).is_some() => value = a,
+            Op::Bin(BinaryOp::And, a, b) => {
+                let (x, mask) = match (constant(a), constant(b)) {
+                    (None, Some(mask)) => (a, mask),
+                    (Some(mask), None) => (b, mask),
+                    _ => return false,
+                };
+                let width = match current.bits {
+                    32 => u128::from(u32::MAX),
+                    64 => u128::from(u64::MAX),
+                    _ => return false,
+                };
+                // The cleared bits are a nonempty run from bit 0 up that
+                // leaves the top bit.
+                let cleared = !mask & width;
+                return cleared != 0
+                    && cleared != width
+                    && cleared & (cleared + 1) == 0
+                    && sp_entry_offset(function, x, sp).is_some();
+            }
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// The return register, at a call that has the shape of a stack-cookie check

@@ -1829,6 +1829,59 @@ fn only_a_loaded_value_scrambled_with_the_stack_pointer_marks_a_stack_cookie_che
     assert_eq!(check_traces("sysv cookie", &ir, &output), 6);
 }
 
+/// An i386 function protected by a stack cookie, as MSVC emits it in a PE32
+/// image, that returns `**(int32_t**)(ebp + 8)`; `align` follows
+/// `push ebp; mov ebp, esp`.
+fn i386_cookie_frame(align: &'static [u8]) -> String {
+    use crate::decompile::entry_registers_tests::Piece::{Call, Code};
+    use crate::decompile::entry_registers_tests::{PE32, Program};
+    let caller = [
+        Code(&[0x55, 0x8b, 0xec]), // push ebp; mov ebp, esp
+        Code(align),
+        Code(&[0x83, 0xec, 0x40]),             // sub esp, 0x40
+        Code(&[0xa1, 0x00, 0x11, 0x00, 0x00]), // mov eax, [0x1100]: the cookie
+        Code(&[0x33, 0xc4]),                   // xor eax, esp
+        Code(&[0x89, 0x44, 0x24, 0x3c]),       // mov [esp + 0x3c], eax
+        Code(&[0x56]),                         // push esi
+        Code(&[0x8b, 0x75, 0x08, 0x8b, 0x36]), // mov esi, [ebp + 8]; mov esi, [esi]
+        Code(&[0x8b, 0x4c, 0x24, 0x40]),       // mov ecx, [esp + 0x40]
+        Code(&[0x8b, 0xc6, 0x5e]),             // mov eax, esi; pop esi
+        Code(&[0x33, 0xcc]),                   // xor ecx, esp
+        Call(1),
+        Code(&[0x8b, 0xe5, 0x5d, 0xc3]), // mov esp, ebp; pop ebp; ret
+    ];
+    // cmp ecx, [0x1100]; jne to the int3 behind the ret; ret
+    let check = [Code(&[
+        0x3b, 0x0d, 0x00, 0x11, 0x00, 0x00, 0x75, 0x01, 0xc3,
+    ])];
+    Program::new(PE32, &[&caller, &check])
+        .answer(0, crate::decompile::profile::current())
+        .text()
+}
+
+/// The aligned frame of `DllGetActivationFactory` in a 32-bit `aadtb.dll`:
+/// `and esp, -16` leaves the cookie's slot, and the stack pointer the check
+/// scrambles it with, at no fixed distance from the entry. The check still
+/// keeps EAX, as in a frame that is not aligned; returning its "result"
+/// names the wrong value.
+#[test]
+fn a_stack_cookie_check_in_an_aligned_i386_frame_keeps_eax() {
+    let plain = i386_cookie_frame(&[]);
+    let aligned = i386_cookie_frame(&[0x83, 0xe4, 0xf0]); // and esp, -16
+    for text in [&plain, &aligned] {
+        assert!(
+            header(text).contains("stack-cookie check taken to keep eax"),
+            "{text}"
+        );
+        assert!(text.contains("return *stack_4;"), "{text}");
+        assert!(!text.contains("return sub_"), "{text}");
+    }
+    // A mask that is not a run of high ones aligns nothing: an ordinary call.
+    let odd = i386_cookie_frame(&[0x83, 0xe4, 0xf5]); // and esp, -11
+    assert!(!header(&odd).contains("stack-cookie"), "{odd}");
+    assert!(odd.contains("return sub_1080("), "{odd}");
+}
+
 #[test]
 fn random_programs_keep_their_trace_as_a_microsoft_x64_image() {
     use crate::decompile::dom::tests::Rng;
