@@ -2608,6 +2608,7 @@ impl CallerIndex {
                 let handed = live | al;
                 match self.callee_reads(target, handed, factory) {
                     Reader::No => Taker::No,
+                    Reader::Leaves(left) => Taker::Leaves(left),
                     Reader::Reads => Taker::Reads,
                     // Its prototype, if the image has one, may say.
                     Reader::Unknown => listed,
@@ -2648,7 +2649,8 @@ impl CallerIndex {
     /// What the code at `start`, called, does with the registers of `live`
     /// as it found them: [`Reader::Reads`] when an instruction on some
     /// path reads one before anything writes it; [`Reader::No`] when every
-    /// path writes each of them, returns or traps first; and
+    /// path writes each of them or traps first; [`Reader::Leaves`] when
+    /// some path returns with them as they were, and no read was seen; and
     /// [`Reader::Unknown`] when no read was seen and some path could not
     /// be followed: a jump or call out of the image's code or through a
     /// pointer reached with one still live, more than [`MAX_STEPS`]
@@ -2687,6 +2689,8 @@ impl CallerIndex {
         // Some path could not be followed. The others are still walked: a
         // read on one of them is an answer.
         let mut unknown = false;
+        // The registers some return leaves as they were found.
+        let mut left = 0u8;
         while let Some((mut address, mut live)) = work.pop() {
             // The instruction before this one was `test al, al` with AL
             // known ([`AL_ZERO`] or [`AL_ONE`], else 0): the branch on it
@@ -2808,7 +2812,11 @@ impl CallerIndex {
                             break;
                         }
                     },
-                    FlowControl::Exception | FlowControl::Return => break,
+                    FlowControl::Return => {
+                        left |= live & (XMM0 | XMM1);
+                        break;
+                    }
+                    FlowControl::Exception => break,
                     FlowControl::Interrupt if instruction.mnemonic() == Mnemonic::Int3 => break,
                     FlowControl::Call | FlowControl::IndirectCall => {
                         // The nested callee is handed the registers as they
@@ -2823,6 +2831,12 @@ impl CallerIndex {
                                     Reader::Reads => return Reader::Reads,
                                     Reader::Unknown => unknown = true,
                                     Reader::No => {}
+                                    // What it returns with untouched, the
+                                    // code after the call may still read
+                                    // (#174): AL is no longer known there.
+                                    Reader::Leaves(kept) => {
+                                        work.push((instruction.next_ip(), kept));
+                                    }
                                 }
                             }
                             _ => unknown = true,
@@ -2838,7 +2852,13 @@ impl CallerIndex {
                 }
             }
         }
-        if unknown { Reader::Unknown } else { Reader::No }
+        if unknown {
+            Reader::Unknown
+        } else if left != 0 {
+            Reader::Leaves(left)
+        } else {
+            Reader::No
+        }
     }
 
     /// The instruction at `address`, when its bytes decode.
@@ -2972,6 +2992,19 @@ impl CallerIndex {
                                 factory,
                             ) {
                                 Taker::No => {}
+                                // The callee returns with it as the function
+                                // left it: the code after the call may take
+                                // it (#174). Only the parts of the answer
+                                // that the float walk owns record what it
+                                // does; a return of the caller with it adds
+                                // nothing, as before.
+                                Taker::Leaves(left) => {
+                                    match self.callee_reads(instruction.next_ip(), left, factory) {
+                                        Reader::Reads => outcome.float_read = true,
+                                        Reader::Unknown => outcome.float_reaches_call = true,
+                                        Reader::No | Reader::Leaves(_) => {}
+                                    }
+                                }
                                 Taker::Reads => outcome.float_read = true,
                                 Taker::Listed(callee) if outcome.float_callees.push(callee) => {}
                                 Taker::Listed(_) | Taker::May => outcome.float_reaches_call = true,
@@ -3168,8 +3201,11 @@ impl SiteCallees {
 /// What the callee of a call reached with a floating-point result register
 /// untouched may do with it.
 enum Taker {
-    /// Its body, code of the image, writes the register or returns first.
+    /// Its body, code of the image, writes the register first.
     No,
+    /// Its body, code of the image, reads none of them, and some path
+    /// returns with these as it found them.
+    Leaves(u8),
     /// Its prototype says, when it is known ([`takes_float`]).
     Listed(ReachedCallee),
     /// Its body, code of the image, reads the register first.
@@ -3182,6 +3218,8 @@ enum Taker {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Reader {
     No,
+    /// No read, and some return leaves these registers as they were.
+    Leaves(u8),
     Unknown,
     Reads,
 }

@@ -1085,6 +1085,49 @@ fn a_float_register_that_reaches_a_call_is_recorded() {
     let unread =
         answer(&then_a_call(&[]), &[(0x180, &nested), (0x1c0, READS_XMM0)]).expect("unread");
     assert!(unread.reached_calls.float_read);
+    // h: call g; cvttsd2si eax, xmm0; ret, where g (mov eax, 1; ret)
+    // returns with XMM0 untouched: h still reads it after g (#174).
+    let mut after_g = call(0x1180, 0x11c0).to_vec();
+    after_g.extend(&READS_XMM0[..4]);
+    after_g.push(0xc3);
+    let leaves: &[u8] = &[0xb8, 1, 0, 0, 0, 0xc3];
+    let unread = answer(&then_a_call(&[]), &[(0x180, &after_g), (0x1c0, leaves)]).expect("unread");
+    assert!(unread.reached_calls.float_read);
+    // A g that writes XMM0 and XMM1 first (xorps both; ret) ends the value.
+    let writes: &[u8] = &[0x0f, 0x57, 0xc0, 0x0f, 0x57, 0xc9, 0xc3];
+    let unread = answer(&then_a_call(&[]), &[(0x180, &after_g), (0x1c0, writes)]).expect("unread");
+    assert!(!unread.reached_calls.float && !unread.reached_calls.float_read);
+    // h(g(n), f(x)) as GCC -O2 -fipa-ra orders it: call f; call g; call h.
+    // f's XMM0 passes g untouched and reaches h, which reads it.
+    let between = call(0x1005, 0x11c0);
+    let unread = answer(
+        &then_a_call(&between),
+        &[(0x180, READS_XMM0), (0x1c0, leaves)],
+    )
+    .expect("unread");
+    assert!(unread.reached_calls.float_read);
+    // The same without floats: that walk's answer is unchanged.
+    let index = CallerIndex::scan(
+        code(
+            0x1000,
+            &then_a_call(&between),
+            &[(0x180, READS_XMM0), (0x1c0, leaves)],
+        ),
+        &[],
+        None,
+        0,
+    );
+    let plain = index
+        .unread_result_without_float_calls(0x1000 + CALLEE)
+        .expect("unread");
+    assert!(!plain.reached_calls.float_read && plain.calls == unread.calls);
+    // ...and a g that writes it leaves h nothing of f's.
+    let unread = answer(
+        &then_a_call(&between),
+        &[(0x180, READS_XMM0), (0x1c0, writes)],
+    )
+    .expect("unread");
+    assert!(!unread.reached_calls.float && !unread.reached_calls.float_read);
     // h: jmp rcx: a body the walk cannot follow may read it. It is
     // listed: a prototype, where the image has one, may say.
     let unread = answer(&then_a_call(&[]), &[(0x180, &[0xff, 0xe1])]).expect("unread");
