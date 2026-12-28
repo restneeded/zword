@@ -1037,9 +1037,13 @@ impl CallerIndex {
             left == Leaves::Written && self.float_callers(entry, links, &mut asked).is_some();
         reads |= asked.reads;
         let beside = beside.or_else(|| self.sets_beside(entry, links).ok());
+        // An argument the function leaves in XMM1 may be the second half
+        // (`{s * 2, t}`). The code is that of a value the caller keeps there
+        // over the call (`-fipa-ra`), so a read of it is a question too.
         let second = beside.is_some_and(|beside| beside.second)
             || reads & XMM1 != 0
-                && self.leaves(entry, XMM1, 0, &mut HashMap::new()) != Leaves::Kept;
+                && (links.pairs && !last
+                    || self.leaves(entry, XMM1, 0, &mut HashMap::new()) != Leaves::Kept);
         // Where the text shows the register as a call left it, the callers
         // alone know the width.
         let width = (settled && !second && last)

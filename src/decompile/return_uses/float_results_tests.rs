@@ -10,7 +10,7 @@ use crate::image::Image;
 const FIXTURE: &[u8] = include_bytes!("../../../tests/fixtures/float_results/float_results.x64");
 
 /// No function is exported, and none has a stub.
-const NONE: Links<'_> = Links {
+pub(in crate::decompile) const NONE: Links<'_> = Links {
     pairs: true,
     exported: &|_| false,
     stubs: &|_| Vec::new(),

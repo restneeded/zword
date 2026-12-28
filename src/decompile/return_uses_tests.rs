@@ -1266,6 +1266,38 @@ impl CalleeSource for Scanned {
     fn unread_result_viewed(&self, address: u64, view: UnreadView) -> Option<Arc<UnreadResult>> {
         visible_unread_result(self.0.unread_result(address).map(Arc::new), view)
     }
+
+    /// Only an index known to hold no Go code answers
+    /// ([`decompile_with_float_callers`]).
+    fn float_result(
+        &self,
+        address: u64,
+        shown: float_results::Shown,
+    ) -> Option<float_results::FloatResult> {
+        self.0
+            .float_result(address, shown, &float_results::tests::NONE)
+    }
+}
+
+/// [`decompile_callee`] of an ELF image whose callers also tell which
+/// floating-point registers they read.
+fn decompile_with_float_callers(
+    instructions: &[&[u8]],
+    after: &[u8],
+    extra: &[(u64, &[u8])],
+) -> Output {
+    let body = instructions.concat();
+    let mut extra = extra.to_vec();
+    extra.push((CALLEE, &body));
+    let mut index = CallerIndex::scan(code(0x1000, after, &extra), &[], None, 0);
+    index.no_go = true;
+    let entry = 0x1000 + CALLEE;
+    index.set_functions(vec![
+        (0x1000, 0x1005 + after.len() as u64),
+        (entry, entry + body.len() as u64),
+    ]);
+    let units = &[(instructions, &[][..])];
+    decompile_units_from("elf", units, &Scanned(index, None), profile::current())
 }
 
 /// The function of `instructions` at `0x1000 + CALLEE` of an image whose
@@ -1320,6 +1352,16 @@ fn decompile_units_importing(
         CallerIndex::scan(code(0x1000, after, &extra), &[], None, 0),
         import,
     );
+    decompile_units_from(format, units, &source, requested)
+}
+
+/// The function of `units` at `0x1000 + CALLEE`, with what `source` says.
+fn decompile_units_from(
+    format: &str,
+    units: &[(&[&[u8]], &[usize])],
+    source: &Scanned,
+    requested: &'static profile::SemanticProfile,
+) -> Output {
     let graph = crate::decompile::system_float_values_tests::graph(
         format,
         "x86_64",
@@ -1332,8 +1374,8 @@ fn decompile_units_importing(
         ..Default::default()
     };
     let ir = crate::ir::lift_function_for_schema(&graph, selected.ir_schema);
-    let side = pipeline::GraphSideInfo::for_semantics(&graph, selected, &source);
-    pipeline::native(ir, side, selected, &options, &source)
+    let side = pipeline::GraphSideInfo::for_semantics(&graph, selected, source);
+    pipeline::native(ir, side, selected, &options, source)
 }
 
 /// `double f(double x) { return x * x; }`: mulsd xmm0, xmm0; ret.
@@ -2456,6 +2498,10 @@ const MKDD: &[&[u8]] = &[
     &[0xc3],
 ];
 
+/// `struct dd mkpar(double s, double t) { return (struct dd){s * 2, t}; }`:
+/// addsd xmm0, xmm0; ret. The second half is the parameter, still in XMM1.
+const MKPAR: &[&[u8]] = &[&[0xf2, 0x0f, 0x58, 0xc0], &[0xc3]];
+
 #[test]
 fn a_second_float_result_left_in_xmm1_is_not_complete_or_high() {
     use crate::decompile::DecompilationStatus;
@@ -2463,15 +2509,16 @@ fn a_second_float_result_left_in_xmm1_is_not_complete_or_high() {
     // `use`: call mkdd; subsd xmm0, xmm1; ret reads both halves. Without
     // a caller in the image (a call through the PLT) nothing proves either.
     let no_caller: &[(u64, &[u8])] = &[(0, &[0xcc; 5])];
-    for (name, after, extra) in [
+    let reads_both = &[0xf2, 0x0f, 0x5c, 0xc1, 0xc3][..];
+    let mkdd = |after, extra| decompile_callee("elf", MKDD, after, extra, profile::current());
+    for (name, out) in [
+        ("read by the caller", mkdd(reads_both, &[])),
+        ("no caller", mkdd(&[0xc3], no_caller)),
         (
-            "read by the caller",
-            &[0xf2, 0x0f, 0x5c, 0xc1, 0xc3][..],
-            &[][..],
+            "an unchanged parameter",
+            decompile_with_float_callers(MKPAR, reads_both, &[]),
         ),
-        ("no caller", &[0xc3][..], no_caller),
     ] {
-        let out = decompile_callee("elf", MKDD, after, extra, profile::current());
         let decompilation = &out.decompilation;
         let text = decompilation.text();
         assert_eq!(
@@ -2492,5 +2539,40 @@ fn a_second_float_result_left_in_xmm1_is_not_complete_or_high() {
             "{name}\n{text}"
         );
         check_citations(name, &out);
+    }
+}
+
+/// The code of [`MKPAR`] is that of `double twice(double s) { return s * 2; }`
+/// as well. Where no caller reads XMM1, nothing says that there is a second
+/// result.
+#[test]
+fn an_unchanged_xmm1_that_no_caller_reads_is_no_second_result() {
+    use crate::decompile::DecompilationStatus;
+    let no_caller: &[(u64, &[u8])] = &[(0, &[0xcc; 5])];
+    for (name, after, extra) in [
+        // addsd xmm0, xmm0; ret
+        (
+            "one half read",
+            &[0xf2, 0x0f, 0x58, 0xc0, 0xc3][..],
+            &[][..],
+        ),
+        // movapd xmm1, xmm0; addsd xmm0, xmm1; ret
+        (
+            "xmm1 written first",
+            &[0x66, 0x0f, 0x28, 0xc8, 0xf2, 0x0f, 0x58, 0xc1, 0xc3][..],
+            &[][..],
+        ),
+        ("no caller", &[0xc3][..], no_caller),
+    ] {
+        let out = decompile_with_float_callers(MKPAR, after, extra);
+        let decompilation = &out.decompilation;
+        let text = decompilation.text();
+        assert_eq!(
+            decompilation.status,
+            DecompilationStatus::Complete,
+            "{name}: {:?}\n{text}",
+            decompilation.unknowns
+        );
+        assert!(!text.contains("xmm1: may hold"), "{name}\n{text}");
     }
 }
