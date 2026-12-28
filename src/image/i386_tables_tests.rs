@@ -141,3 +141,45 @@ fn the_slots_the_loader_fills_are_no_table() {
         assert!(at(0x40_0000 + free).is_ok(), "{free:x}");
     }
 }
+
+/// The descriptors of the imports are read alone, not with their section,
+/// which may be larger than one metadata read.
+#[test]
+fn a_table_is_read_when_the_imports_lie_in_a_large_section() {
+    // One page more than a metadata read may hold.
+    const SIZE: u32 = BoundedObjectRead::MAX_SINGLE_READ as u32 + 0x1000;
+    const SIZE_OF_IMAGE: usize = 0xd0;
+    // The header of the last section, at 0x404000, which grows.
+    const SECTION: usize = 0x1f0;
+    let mut bytes = Pe32::new().finish(false);
+    bytes.resize(RELOCATIONS + SIZE as usize, 0);
+    let raw = |rva: usize| RELOCATIONS + rva - 0x4000;
+    for (at, value) in [
+        (SIZE_OF_IMAGE, 0x4000 + SIZE),
+        (SECTION + 8, SIZE),
+        (SECTION + 16, SIZE),
+        // Initialized data that is only read, as `.rdata`.
+        (SECTION + 36, 0x4000_0040),
+        (DIRECTORIES + 8, 0x4000),
+        (DIRECTORIES + 12, 40),
+        // One library with one slot. Zeros end both lists.
+        (raw(0x400c), 0x4080),
+        (raw(0x4010), 0x4100),
+        (raw(0x4100), 0x8000_0001),
+        (raw(0x4200), 0x40_1000),
+        (raw(0x4204), 0x40_1008),
+    ] {
+        set(&mut bytes, at, value);
+    }
+    bytes[raw(0x4080)..][..6].copy_from_slice(b"a.dll\0");
+
+    let words = [0, 0x10, 0x40, 0, 8, 0x10, 0x40, 0].to_vec();
+    let at = |address| read(bytes.clone(), address, 8, I386TableWords::Addresses);
+    assert_eq!(at(0x40_4200), Ok((raw(0x4200) as u64, words)));
+    // The slot the loader fills is known, and no table may lie over it.
+    let found = at(0x40_4100);
+    assert!(
+        found.as_ref().unwrap_err().contains("the PE loader writes"),
+        "{found:?}"
+    );
+}

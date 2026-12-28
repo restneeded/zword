@@ -1,7 +1,7 @@
 //! Constant tables of 32-bit x86 images: bytes that the file fixes and that
 //! neither the program nor its loader writes, as far as the headers say so.
 
-use super::{BoundedObjectRead, Image, MAX_PE_LOADER_WRITES, MAX_STATIC_TABLE_BYTES};
+use super::{BoundedObjectRead, Image, MAX_ANY_SIZE_LOADER_WRITES, MAX_STATIC_TABLE_BYTES};
 use super::{merge_loader_writes, pe_loader_slot_writes, verify_pe_dispatch_table};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use object::{ReadRef, elf, pe};
@@ -43,7 +43,9 @@ impl Pe32LoaderWrites {
         image: &object::read::pe::PeFile32<'data, R>,
         data: R,
     ) -> Result<Self> {
-        let slots = pe_loader_slot_writes(image, data, true, MAX_PE_LOADER_WRITES)?;
+        // The bound of `pe_loader_writes`: under the smaller one the import
+        // table is read with its whole section, which may be too large.
+        let slots = pe_loader_slot_writes(image, data, true, MAX_ANY_SIZE_LOADER_WRITES)?;
         let mut relocations = Vec::new();
         let directory = image
             .data_directory(pe::IMAGE_DIRECTORY_ENTRY_BASERELOC)
