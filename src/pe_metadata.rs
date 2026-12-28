@@ -1303,8 +1303,15 @@ pub(crate) fn read_pe32_security_cookie(file: ImageInput) -> Result<Option<u64>>
 }
 
 /// The virtual address at offset `field` of a PE32 image's load configuration
-/// (`IMAGE_LOAD_CONFIG_DIRECTORY32`), when the directory is long enough to
+/// (`IMAGE_LOAD_CONFIG_DIRECTORY32`), when the structure is long enough to
 /// hold it and it is not 0.
+///
+/// The structure's own `Size` says how long it is, as the loader reads it.
+/// The data directory's size does not: MSVC's i386 linker writes 0x40 there
+/// (the length Windows XP's loader required) whatever the structure holds,
+/// so a directory size cap would hide every field past `SecurityCookie`,
+/// among them `GuardCFCheckFunctionPointer` (aadtb.dll: directory 0x40,
+/// structure 0xc4).
 fn read_pe32_load_config_address(file: ImageInput, field: u64) -> Result<Option<u64>> {
     let Some(mut pe) = Pe::parse(file, Layout::Declared)? else {
         return Ok(None);
@@ -1314,7 +1321,7 @@ fn read_pe32_load_config_address(file: ImageInput, field: u64) -> Result<Option<
         return Ok(None);
     }
     let start = pe.map(directory.rva, 4)?;
-    let declared = u64::from(dword(&pe.read::<4>(start)?, 0)).min(u64::from(directory.size));
+    let declared = u64::from(dword(&pe.read::<4>(start)?, 0));
     if declared < field + 4 {
         return Ok(None);
     }

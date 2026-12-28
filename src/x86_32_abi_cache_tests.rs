@@ -319,6 +319,31 @@ fn the_fixture_images_share_the_layout_key_and_differ_in_evidence() {
 }
 
 #[test]
+fn the_guard_check_slot_is_read_past_an_xp_sized_load_config_directory() {
+    // MSVC's i386 linker writes 0x40 as the directory's size whatever the
+    // structure holds (aadtb.dll: 0x40, structure 0xc4). The structure's own
+    // Size covers the guard check at +72, so the slot is the image's.
+    let mut bytes = bytes(&FIRST);
+    let at = 0x80 + 24 + 96 + 8 * 10 + 4;
+    bytes[at..at + 4].copy_from_slice(&0x40_u32.to_le_bytes());
+    let image =
+        Image::open_snapshot_bytes(std::path::Path::new("pe32.exe"), bytes.into()).unwrap();
+    assert_eq!(
+        image.read_pe32_guard_check_slot().unwrap(),
+        Some(u64::from(GUARD_SLOT))
+    );
+    let graph = graph_of(&image, GUARD_CALL, AnalysisProfile::Current);
+    assert!(names_guard(&graph), "the guard check call is not recognized");
+    // A structure too short for the field still has none.
+    let mut bytes = self::bytes(&FIRST);
+    // The structure at RVA 0x2100 is at file offset 0x700 (.rdata: 0x600).
+    bytes[0x700..0x704].copy_from_slice(&0x48_u32.to_le_bytes());
+    let image =
+        Image::open_snapshot_bytes(std::path::Path::new("pe32.exe"), bytes.into()).unwrap();
+    assert_eq!(image.read_pe32_guard_check_slot().unwrap(), None);
+}
+
+#[test]
 fn a_thread_names_the_imports_of_the_binary_it_is_analysing() {
     let (first, second) = on_a_new_thread(|| {
         let first = graph_of(&open(&FIRST), IMPORT_CALL, AnalysisProfile::Current);
