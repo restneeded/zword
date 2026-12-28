@@ -146,6 +146,10 @@ pub enum I386Basis {
     /// (observed): `__guard_check_icall_fptr`, called with the target in
     /// ECX and removing nothing.
     GuardCheck,
+    /// The stack cookie check behind an indirect call (inferred): the check
+    /// re-reads the cookie from its slot, and scrambles it with the stack
+    /// pointer it was stored with, only if the call removes these bytes.
+    CookieFrame,
 }
 
 impl I386Basis {
@@ -159,6 +163,7 @@ impl I386Basis {
             Self::OwnReturns => "own returns",
             Self::OwnEntry => "own entry registers",
             Self::GuardCheck => "load config guard check",
+            Self::CookieFrame => "stack cookie frame",
         }
     }
 }
@@ -2326,6 +2331,23 @@ pub(crate) fn model_calls(
     if decisions.is_empty() {
         return 0;
     }
+    if let Some((address, pops)) = cookie_frame_call(graph, &decisions, &callees) {
+        decisions.insert(
+            address,
+            Ok(Decision::Call(I386Call {
+                kind: if pops == 0 {
+                    I386Kind::Cdecl
+                } else {
+                    I386Kind::Stdcall
+                },
+                callee_pops: pops,
+                stack_words: u8::try_from(pops / 4).ok(),
+                basis: I386Basis::CookieFrame,
+                reads: None,
+                edx_alone: false,
+            })),
+        );
+    }
     // Follow the stack with the modeled calls: every return must find the
     // stack pointer at the return address, and joins must agree. A frame
     // helper's call is composed with what the walk knows at it.
@@ -2785,8 +2807,291 @@ fn decide(
             reads: None,
             edx_alone: false,
         }),
-        None => Err("an indirect call with no evidence of who removes its arguments".to_owned()),
+        None => Err(NO_INDIRECT_EVIDENCE.to_owned()),
     }
+}
+
+/// Why [`decide`] leaves an indirect call that returns unmodeled.
+const NO_INDIRECT_EVIDENCE: &str = "an indirect call with no evidence of who removes its arguments";
+
+/// A stack address in [`cookie_frame_call`]: `offset` bytes from the stack
+/// pointer at `anchor` (the entry, or an `and esp, mask` that aligns the
+/// frame), plus the bytes the open call removes once it is `past`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Anchored {
+    anchor: u64,
+    offset: i64,
+    past: bool,
+}
+
+impl Anchored {
+    fn plus(self, bytes: i64) -> Self {
+        Self {
+            offset: self.offset + bytes,
+            ..self
+        }
+    }
+}
+
+/// What a register holds of the stack cookie in [`cookie_frame_call`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CookieValue {
+    /// A word loaded from an absolute address.
+    Loaded,
+    /// That word xored with the stack pointer, which was this.
+    Scrambled(Anchored),
+    /// A word read from the stack, there.
+    Reread(Anchored),
+    /// That word xored with the stack pointer, which was `with`.
+    Checked { slot: Anchored, with: Anchored },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CookieState {
+    esp: Option<Anchored>,
+    registers: [Option<CookieValue>; 8],
+}
+
+impl CookieState {
+    fn join(&self, other: &Self) -> Self {
+        fn same<T: PartialEq>(a: Option<T>, b: Option<T>) -> Option<T> {
+            if a == b { a } else { None }
+        }
+        Self {
+            esp: same(self.esp, other.esp),
+            registers: std::array::from_fn(|index| {
+                same(self.registers[index], other.registers[index])
+            }),
+        }
+    }
+}
+
+/// The one indirect call of a function no evidence fixes, and the bytes it
+/// removes, when a stack cookie check proves them: the cookie is scrambled
+/// with the stack pointer and stored before the call, and after it every
+/// check MSVC's `__security_check_cookie` is called for (a callee that
+/// keeps EDX and reads ECX) re-reads the slot and scrambles the word with
+/// the stack pointer. A check passes only where both are the ones of the
+/// store, so the stack pointer after the call is fixed even in a frame
+/// aligned with `and esp, -16`, where the walk from the entry knows
+/// nothing. `None` unless every other call is modeled, the slot and the
+/// scrambling stack pointer give the same bytes in every check, and no
+/// check disagrees with the store.
+fn cookie_frame_call(
+    graph: &FunctionGraph,
+    decisions: &HashMap<u64, Result<Decision, String>>,
+    callees: &HashMap<u64, CalleeStack>,
+) -> Option<(u64, u16)> {
+    let mut open = None;
+    for (address, decision) in decisions {
+        match decision {
+            Ok(Decision::Call(call)) if call.kind != I386Kind::StackProbe => {}
+            Err(reason) if reason == NO_INDIRECT_EVIDENCE && open.is_none() => {
+                open = Some(*address);
+            }
+            _ => return None,
+        }
+    }
+    let open = open?;
+    let starts: HashMap<u64, usize> = (graph.blocks.iter().enumerate())
+        .map(|(index, block)| (block.start, index))
+        .collect();
+    let entry = *starts.get(&graph.entry)?;
+    let mut factory = InstructionInfoFactory::new();
+    let mut states: Vec<Option<CookieState>> = vec![None; graph.blocks.len()];
+    states[entry] = Some(CookieState {
+        esp: Some(Anchored {
+            anchor: graph.entry,
+            offset: 0,
+            past: false,
+        }),
+        registers: [None; 8],
+    });
+    let mut stores = BTreeSet::new();
+    let mut checks = BTreeSet::new();
+    let mut work = vec![entry];
+    let mut budget = graph.blocks.len().saturating_mul(16).max(256);
+    while let Some(index) = work.pop() {
+        budget = budget.checked_sub(1)?;
+        let block = &graph.blocks[index];
+        let mut state = states[index].clone()?;
+        for record in &block.instructions {
+            let instruction = decode(record)?;
+            let esp = state.esp;
+            let registers = state.registers;
+            let stack = |instruction: &Instruction| {
+                (instruction.memory_base() == Register::ESP
+                    && instruction.memory_index() == Register::None
+                    && instruction.memory_size().size() == 4)
+                    .then(|| {
+                        esp.map(|esp| esp.plus(i64::from(instruction.memory_displacement32() as i32)))
+                    })
+                    .flatten()
+            };
+            if matches!(
+                instruction.flow_control(),
+                FlowControl::Call | FlowControl::IndirectCall
+            ) {
+                let target = (instruction.op0_kind() == OpKind::NearBranch32)
+                    .then(|| instruction.near_branch_target());
+                // `__security_check_cookie`'s summary: ECX read, nothing
+                // else, nothing removed.
+                if let Some(callee) = target.and_then(|target| callees.get(&target))
+                    && callee.pops == Ok(0)
+                    && callee.ecx
+                    && !callee.edx
+                    && callee.other.is_none()
+                    && callee.stack_read == 0
+                    && !callee.probe
+                    && let Some(CookieValue::Checked { slot, with }) = registers[ECX]
+                {
+                    checks.insert((slot.anchor, slot.offset, slot.past, with.anchor, with.offset, with.past));
+                }
+                state.esp = match decisions.get(&record.address) {
+                    _ if record.address == open => match esp {
+                        Some(esp) if !esp.past => Some(Anchored { past: true, ..esp }),
+                        _ => None,
+                    },
+                    Some(Ok(Decision::Call(call))) => {
+                        esp.map(|esp| esp.plus(i64::from(call.callee_pops)))
+                    }
+                    None if target == Some(instruction.next_ip()) => esp.map(|esp| esp.plus(-4)),
+                    _ => None,
+                };
+                for register in [0, ECX, EDX] {
+                    state.registers[register] = None;
+                }
+                continue;
+            }
+            let info = factory.info(&instruction);
+            for used in info.used_registers() {
+                if matches!(
+                    used.access(),
+                    OpAccess::Write | OpAccess::ReadWrite | OpAccess::CondWrite | OpAccess::ReadCondWrite
+                ) && let Some(register) = index_of(used.register())
+                {
+                    state.registers[register] = None;
+                }
+            }
+            let destination = (instruction.op_count() == 2
+                && instruction.op0_kind() == OpKind::Register
+                && instruction.op0_register().size() == 4)
+                .then(|| index_of(instruction.op0_register()))
+                .flatten();
+            let source = (instruction.op1_kind() == OpKind::Register)
+                .then(|| instruction.op1_register());
+            match (instruction.mnemonic(), destination) {
+                (Mnemonic::Mov, Some(register)) if register != ESP => {
+                    state.registers[register] = if instruction.op1_kind() == OpKind::Memory {
+                        if absolute_operand(&instruction).is_some() {
+                            Some(CookieValue::Loaded)
+                        } else {
+                            stack(&instruction).map(CookieValue::Reread)
+                        }
+                    } else {
+                        source.and_then(index_of).and_then(|from| registers[from])
+                    };
+                }
+                (Mnemonic::Xor, Some(register))
+                    if register != ESP && source == Some(Register::ESP) =>
+                {
+                    state.registers[register] = match (registers[register], esp) {
+                        (Some(CookieValue::Loaded), Some(esp)) => Some(CookieValue::Scrambled(esp)),
+                        (Some(CookieValue::Reread(slot)), Some(with)) => {
+                            Some(CookieValue::Checked { slot, with })
+                        }
+                        _ => None,
+                    };
+                }
+                _ => {}
+            }
+            if instruction.mnemonic() == Mnemonic::Mov
+                && instruction.op0_kind() == OpKind::Memory
+                && let Some(CookieValue::Scrambled(with)) =
+                    source.and_then(index_of).and_then(|from| registers[from])
+            {
+                let slot = stack(&instruction)?;
+                stores.insert((slot.anchor, slot.offset, slot.past, with.anchor, with.offset, with.past));
+            }
+            // The stack pointer.
+            let writes_esp = info.used_registers().iter().any(|used| {
+                index_of(used.register()) == Some(ESP)
+                    && matches!(
+                        used.access(),
+                        OpAccess::Write | OpAccess::ReadWrite | OpAccess::CondWrite | OpAccess::ReadCondWrite
+                    )
+            });
+            if !writes_esp {
+                continue;
+            }
+            let immediate = matches!(
+                instruction.op1_kind(),
+                OpKind::Immediate8to32 | OpKind::Immediate32
+            )
+            .then(|| i64::from(instruction.immediate(1) as i32));
+            state.esp = if instruction.op0_kind() == OpKind::Register
+                && instruction.op0_register() == Register::ESP
+            {
+                match (instruction.mnemonic(), immediate) {
+                    (Mnemonic::Add, Some(bytes)) => esp.map(|esp| esp.plus(bytes)),
+                    (Mnemonic::Sub, Some(bytes)) => esp.map(|esp| esp.plus(-bytes)),
+                    // A run of high ones aligns the frame: a new anchor.
+                    (Mnemonic::And, Some(mask)) if mask < 0 && (-mask).count_ones() == 1 => {
+                        Some(Anchored {
+                            anchor: record.address,
+                            offset: 0,
+                            past: false,
+                        })
+                    }
+                    _ => None,
+                }
+            } else {
+                match i64::from(instruction.stack_pointer_increment()) {
+                    0 => None,
+                    bytes => esp.map(|esp| esp.plus(bytes)),
+                }
+            };
+        }
+        for successor in &block.successors {
+            let Some(&next) = starts.get(successor) else {
+                continue;
+            };
+            let joined = match &states[next] {
+                None => state.clone(),
+                Some(existing) => existing.join(&state),
+            };
+            if states[next].as_ref() != Some(&joined) {
+                states[next] = Some(joined);
+                work.push(next);
+            }
+        }
+    }
+    // One store, before the call.
+    let [(anchor, slot, false, with_anchor, with, false)] = stores.into_iter().collect::<Vec<_>>()[..]
+    else {
+        return None;
+    };
+    let mut pops = None;
+    for (check_anchor, check_slot, slot_past, check_with_anchor, check_with, with_past) in checks {
+        if (check_anchor, check_with_anchor) != (anchor, with_anchor) || slot_past != with_past {
+            return None;
+        }
+        let bytes = (slot - check_slot, with - check_with);
+        if !slot_past {
+            // A check before the call must find the store as it is.
+            if bytes != (0, 0) {
+                return None;
+            }
+            continue;
+        }
+        if bytes.0 != bytes.1 || pops.is_some_and(|pops| pops != bytes.0) {
+            return None;
+        }
+        pops = Some(bytes.0);
+    }
+    let pops = pops?;
+    (pops >= 0 && pops % 4 == 0 && pops <= i64::from(MAX_STACK_WORDS) * 4)
+        .then(|| (open, pops as u16))
 }
 
 /// The `// assumes:` text for the conventions of a function's calls when

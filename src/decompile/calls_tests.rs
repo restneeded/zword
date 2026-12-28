@@ -1833,6 +1833,12 @@ fn only_a_loaded_value_scrambled_with_the_stack_pointer_marks_a_stack_cookie_che
 /// image, that returns `**(int32_t**)(ebp + 8)`; `align` follows
 /// `push ebp; mov ebp, esp`.
 fn i386_cookie_frame(align: &'static [u8]) -> String {
+    i386_cookie_frame_calling(align, &[])
+}
+
+/// [`i386_cookie_frame`] with `middle` run after `push esi`, before the
+/// value is loaded.
+fn i386_cookie_frame_calling(align: &'static [u8], middle: &'static [u8]) -> String {
     use crate::decompile::entry_registers_tests::Piece::{Call, Code};
     use crate::decompile::entry_registers_tests::{PE32, Program};
     let caller = [
@@ -1843,6 +1849,7 @@ fn i386_cookie_frame(align: &'static [u8]) -> String {
         Code(&[0x33, 0xc4]),                   // xor eax, esp
         Code(&[0x89, 0x44, 0x24, 0x3c]),       // mov [esp + 0x3c], eax
         Code(&[0x56]),                         // push esi
+        Code(middle),
         Code(&[0x8b, 0x75, 0x08, 0x8b, 0x36]), // mov esi, [ebp + 8]; mov esi, [esi]
         Code(&[0x8b, 0x4c, 0x24, 0x40]),       // mov ecx, [esp + 0x40]
         Code(&[0x8b, 0xc6, 0x5e]),             // mov eax, esi; pop esi
@@ -1880,6 +1887,41 @@ fn a_stack_cookie_check_in_an_aligned_i386_frame_keeps_eax() {
     let odd = i386_cookie_frame(&[0x83, 0xe4, 0xf5]); // and esp, -11
     assert!(!header(&odd).contains("stack-cookie"), "{odd}");
     assert!(odd.contains("return sub_1080("), "{odd}");
+}
+
+/// `DllCanUnloadNow` in a 32-bit `aadtb.dll` calls `esi` with one word
+/// pushed, and nothing says who removes it. The cookie check behind it
+/// re-reads the slot 4 bytes further from the stack pointer than the
+/// store, and scrambles it with a stack pointer 4 bytes higher: the call
+/// removes its word, and the function still returns its value.
+#[test]
+fn a_stack_cookie_check_proves_what_an_indirect_call_removes() {
+    // push 7; mov edx, [ebp + 0xc]; call edx
+    const ONE_WORD: &[u8] = &[0x6a, 0x07, 0x8b, 0x55, 0x0c, 0xff, 0xd2];
+    let plain = i386_cookie_frame_calling(&[], ONE_WORD);
+    let aligned = i386_cookie_frame_calling(&[0x83, 0xe4, 0xf0], ONE_WORD);
+    for text in [&plain, &aligned] {
+        assert!(text.contains("return *stack_4;"), "{text}");
+        assert!(
+            header(text).contains("i386_stdcall 1 (stack cookie frame 1)"),
+            "{text}"
+        );
+        assert!(!text.contains("return sub_"), "{text}");
+        assert!(!text.contains("no evidence of who removes"), "{text}");
+    }
+    // Where the frame is not aligned, the pushed word is its argument.
+    assert!(plain.contains("(7);"), "{plain}");
+    // A second such call leaves both open: one check cannot share out the
+    // bytes between them.
+    let twice = i386_cookie_frame_calling(
+        &[0x83, 0xe4, 0xf0],
+        &[
+            0x6a, 0x07, 0x8b, 0x55, 0x0c, 0xff, 0xd2, // push 7; ...; call edx
+            0x6a, 0x08, 0x8b, 0x55, 0x10, 0xff, 0xd2, // push 8; ...; call edx
+        ],
+    );
+    assert!(twice.contains("no evidence of who removes"), "{twice}");
+    assert!(!twice.contains("return *stack_4;"), "{twice}");
 }
 
 #[test]

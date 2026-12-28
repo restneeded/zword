@@ -72,7 +72,9 @@ pub(super) fn arguments(
         (_, None) => Source::Heuristic,
     };
     let confidence = match call.basis {
-        I386Basis::CallerCleanup | I386Basis::CalleeReturns => Confidence::Medium,
+        I386Basis::CallerCleanup | I386Basis::CalleeReturns | I386Basis::CookieFrame => {
+            Confidence::Medium
+        }
         _ => Confidence::High,
     };
     let mut args = Vec::new();
