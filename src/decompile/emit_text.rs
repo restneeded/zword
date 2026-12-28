@@ -6311,6 +6311,16 @@ impl Printer<'_> {
                         " /* {register} = {shown}: may be the second half of the result */"
                     ));
                 }
+                // The float-results layer: XMM1 may hold the second half of
+                // the floating-point result this return shows, which the
+                // text does not render.
+                if emit::float_returned(function, values).is_some()
+                    && function.has_issue(IssueKind::SecondFloatResultNotProven)
+                {
+                    line.text.push_str(
+                        " /* xmm1: may hold the second half of the floating-point result */",
+                    );
+                }
                 self.left_for_the_caller(line, values);
             }
             Terminator::TailCall { site, values, .. } => {

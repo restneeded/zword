@@ -2444,3 +2444,53 @@ fn a_result_every_caller_drops_is_shown_where_the_body_makes_it() {
     assert!(text.contains("overwrites the result registers"), "{text}");
     assert_eq!(text, before.decompilation.text());
 }
+
+/// `struct dd { double a, b; }; dd mkdd(double x, double y) { return {x + y,
+/// x * y}; }` at -O2 (issue #167): movapd xmm2, xmm0; addsd xmm0, xmm1;
+/// mulsd xmm1, xmm2; ret. The product is left in XMM1, the second half of
+/// the struct, which the text does not render.
+const MKDD: &[&[u8]] = &[
+    &[0x66, 0x0f, 0x28, 0xd0],
+    &[0xf2, 0x0f, 0x58, 0xc1],
+    &[0xf2, 0x0f, 0x59, 0xca],
+    &[0xc3],
+];
+
+#[test]
+fn a_second_float_result_left_in_xmm1_is_not_complete_or_high() {
+    use crate::decompile::DecompilationStatus;
+    use crate::decompile::confidence::Confidence;
+    // `use`: call mkdd; subsd xmm0, xmm1; ret reads both halves. Without
+    // a caller in the image (a call through the PLT) nothing proves either.
+    let no_caller: &[(u64, &[u8])] = &[(0, &[0xcc; 5])];
+    for (name, after, extra) in [
+        (
+            "read by the caller",
+            &[0xf2, 0x0f, 0x5c, 0xc1, 0xc3][..],
+            &[][..],
+        ),
+        ("no caller", &[0xc3][..], no_caller),
+    ] {
+        let out = decompile_callee("elf", MKDD, after, extra, profile::current());
+        let decompilation = &out.decompilation;
+        let text = decompilation.text();
+        assert_eq!(
+            decompilation.status,
+            DecompilationStatus::Partial,
+            "{name}\n{text}"
+        );
+        assert!(
+            decompilation.unknowns.iter().any(|unknown| unknown.reason
+                == "xmm1 may hold the second half of the floating-point result"),
+            "{name}: {:?}",
+            decompilation.unknowns
+        );
+        let confidence = decompilation.confidence.as_ref().expect("confidence");
+        assert!(confidence.min < Confidence::High, "{name}: {confidence:?}");
+        assert!(
+            text.contains("; /* xmm1: may hold the second half of the floating-point result */"),
+            "{name}\n{text}"
+        );
+        check_citations(name, &out);
+    }
+}

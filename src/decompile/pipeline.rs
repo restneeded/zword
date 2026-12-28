@@ -3874,6 +3874,12 @@ fn typed_text(
             if stack_words {
                 assumed.min = Confidence::Low;
             }
+            // XMM1 may hold the second half of the floating-point result
+            // the text shows (`float_results`): a part of what the function
+            // returns may be missing, so the text is not of high confidence.
+            if function.has_issue(super::hir::IssueKind::SecondFloatResultNotProven) {
+                assumed.min = assumed.min.min(Confidence::Medium);
+            }
             decompilation.confidence = Some(assumed.clone());
             provenance = with_provenance.then(|| {
                 Box::new(provenance::build(
